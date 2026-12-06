@@ -1,0 +1,56 @@
+# Stock firmware (Steam UI, 1080p60, idle) per-frame BCM command lists, captured 2026-12-06
+# from DRAM with slprobe --dump. Format: value -> register. Two sets (A/B) alternate.
+# Chain lists are pushed into BCM Q0 (CPCB0 vsync); they push the others into Q13 (0xF7B50068/6C).
+
+--- list @12427160 32 bytes 
+   12017700 -> f7b50068  ?F7B5 (BCM queue push?) +0x68
+   10000028 -> f7b5006c  ?F7B5 (BCM queue push?) +0x6c
+   12426b20 -> f7b50068  ?F7B5 (BCM queue push?) +0x68
+   10000050 -> f7b5006c  ?F7B5 (BCM queue push?) +0x6c
+--- list @12017700 40 bytes 
+   00000000 -> f7f72c64  VPP byte reg idx 0x4b19
+   00000001 -> f7f70420  VPP byte reg idx 0x4108
+   050002d0 -> f7f71000  IG plane loader +0x0
+   02800000 -> f7f71004  IG plane loader +0x4
+   00000001 -> f7f7100c  IG plane loader +0xc
+--- list @12426b20 80 bytes 
+   00000000 -> f7f50d08  VPP dHub2D ch0 (MV) +0x8
+   12564800 -> f7f50d00  VPP dHub2D ch0 (MV) +0x0
+   21e005a0 -> f7f50d04  VPP dHub2D ch0 (MV) +0x4
+   000005a0 -> f7f50d10  VPP dHub2D ch0 (MV) +0x10
+   00000001 -> f7f50d08  VPP dHub2D ch0 (MV) +0x8
+   00000000 -> f7d10e28  AG dHub2D ch9 (GFX) +0x8
+   13fe2580 -> f7d10e20  AG dHub2D ch9 (GFX) +0x0
+   22d01400 -> f7d10e24  AG dHub2D ch9 (GFX) +0x4
+   00010028 -> f7d10e30  AG dHub2D ch9 (GFX) +0x10
+   00000001 -> f7d10e28  AG dHub2D ch9 (GFX) +0x8
+--- list @12426e40 32 bytes 
+   12000000 -> f7b50068  ?F7B5 (BCM queue push?) +0x68
+   10000018 -> f7b5006c  ?F7B5 (BCM queue push?) +0x6c
+   12426800 -> f7b50068  ?F7B5 (BCM queue push?) +0x68
+   10000050 -> f7b5006c  ?F7B5 (BCM queue push?) +0x6c
+--- list @12000000 40 bytes 
+   00000000 -> f7f72c64  VPP byte reg idx 0x4b19
+   00000001 -> f7f70420  VPP byte reg idx 0x4108
+   050002d0 -> f7f71000  IG plane loader +0x0
+   02800000 -> f7f71004  IG plane loader +0x4
+   00000001 -> f7f7100c  IG plane loader +0xc
+--- list @12426800 80 bytes 
+   00000000 -> f7f50d08  VPP dHub2D ch0 (MV) +0x8
+   12564800 -> f7f50d00  VPP dHub2D ch0 (MV) +0x0
+   21e005a0 -> f7f50d04  VPP dHub2D ch0 (MV) +0x4
+   000005a0 -> f7f50d10  VPP dHub2D ch0 (MV) +0x10
+   00000001 -> f7f50d08  VPP dHub2D ch0 (MV) +0x8
+   00000000 -> f7d10e28  AG dHub2D ch9 (GFX) +0x8
+   13fe2580 -> f7d10e20  AG dHub2D ch9 (GFX) +0x0
+   22d01400 -> f7d10e24  AG dHub2D ch9 (GFX) +0x4
+   00010028 -> f7d10e30  AG dHub2D ch9 (GFX) +0x10
+   00000001 -> f7d10e28  AG dHub2D ch9 (GFX) +0x8
+
+# BCM scheduler block 0xF7B50100-0xF7B501A8
+f7b50100: 00000000 00000001 00000002 00000003 00000004 00000005 0000001f 0000001f
+f7b50120: 0000001f 0000001f 0000001f 0000001f 0000001f 0000001f 0000001f 0000001f
+f7b50140: 0000001f 00000000 000ffffe 00000000 00000000 00000000 00000000 00000000
+f7b50160: 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+f7b50180: 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+f7b501a0: 00000000 00000000 00000000 -------- -------- -------- -------- --------

@@ -1,0 +1,64 @@
+Subject: [PATCH 1/4] ARM: dts: berlin2cd-valve-steamlink: GPU, watchdog and display memory
+
+Describe what Linux needs after a kexec from Valve's stock firmware:
+
+- the Vivante GC1000 3D GPU, so etnaviv can drive it;
+- wdt4, the DesignWare watchdog the stock firmware leaves running, so
+  dw_wdt keeps feeding it;
+- a reserved, unmapped region at 0x1fa00000 that steamlink-drm uses for
+  its display command lists, blank frame and video-plane buffer.
+
+---
+ .../dts/synaptics/berlin2cd-valve-steamlink.dts    | 42 ++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/arch/arm/boot/dts/synaptics/berlin2cd-valve-steamlink.dts b/arch/arm/boot/dts/synaptics/berlin2cd-valve-steamlink.dts
+index 79ac842ae..11674fd15 100644
+--- a/arch/arm/boot/dts/synaptics/berlin2cd-valve-steamlink.dts
++++ b/arch/arm/boot/dts/synaptics/berlin2cd-valve-steamlink.dts
+@@ -77,3 +77,45 @@ &usb1 {
+ };
+ 
+ &eth1 { status = "okay"; };
++
++/*
++ * The stock firmware starts this watchdog (4 s timeout) and it cannot be
++ * stopped once running. After a late kexec hand-over dw_wdt finds it running
++ * and keeps it fed; otherwise it stays off until something opens it.
++ */
++&wdt4 { status = "okay"; };
++
++/*
++ * Memory for steamlink-drm's command lists, blank frame and video-plane
++ * buffer after a late kexec hand-over. Kept away from the kernel so the
++ * display hardware can keep reading it across the hand-over.
++ */
++/ {
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		framebuffer@1fa00000 {
++			compatible = "valve,steamlink-ig-memory";
++			reg = <0x1fa00000 0x600000>;
++			no-map;
++		};
++	};
++};
++
++/*
++ * Vivante GC1000 rev 0x5015 3D GPU (Valve: "marvell,berlin-gpu3d" at the same
++ * address, interrupt SPI 5). Driven by etnaviv; Mesa uses it as a render-only
++ * GPU next to the scanout device.
++ */
++&{/soc@f7000000} {
++	gpu: gpu@bc0000 {
++		compatible = "vivante,gc";
++		reg = <0xbc0000 0x800>;
++		interrupts = <GIC_SPI 5 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&chip_clk CLKID_GFX3D_CORE>, <&chip_clk CLKID_GFX3D_SYS>,
++			 <&chip_clk CLKID_GFX3D_EXTRA>;
++		clock-names = "core", "bus", "shader";
++	};
++};

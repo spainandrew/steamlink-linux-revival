@@ -1,0 +1,825 @@
+Subject: [PATCH 3/4] drm/tiny: add steamlink-drm, a KMS driver for the Steam Link IG plane
+
+Valve's firmware configures the Berlin VPP display pipeline (HDMI, timing,
+scaler, colour conversion) and shows its UI on the 1280x720 IG plane, fed
+by command lists the BCM runs at every vsync. After a kexec while the UI is
+up, the pipeline stays configured. steamlink-drm rebuilds those lists,
+keeps them queued and points the plane's DMA at the framebuffer userspace
+asked for: zero-copy scanout, page flips on vsync and vblank events.
+
+The plane always applies per-pixel alpha, so the driver only offers
+XRGB8888 and makes CPU-drawn damage opaque itself. Only usable after a late
+kexec hand-over, so the module creates its own device and is loaded on
+purpose (not from the device tree).
+
+---
+ drivers/gpu/drm/tiny/Kconfig         |  13 +
+ drivers/gpu/drm/tiny/Makefile        |   1 +
+ drivers/gpu/drm/tiny/steamlink-drm.c | 766 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 780 insertions(+)
+
+diff --git a/drivers/gpu/drm/tiny/Kconfig b/drivers/gpu/drm/tiny/Kconfig
+index f0e72d4b6..d02c906cb 100644
+--- a/drivers/gpu/drm/tiny/Kconfig
++++ b/drivers/gpu/drm/tiny/Kconfig
+@@ -98,6 +98,19 @@ config DRM_PIXPAPER
+ 
+ 	  If M is selected, the module will be built as pixpaper.ko.
+ 
++config DRM_STEAMLINK
++	tristate "Valve Steam Link display (after a late kexec hand-over)"
++	depends on DRM && OF && (ARCH_BERLIN || COMPILE_TEST)
++	select DRM_CLIENT_SELECTION
++	select DRM_GEM_DMA_HELPER
++	select DRM_KMS_HELPER
++	help
++	  KMS driver for the graphics plane of the original Valve Steam Link,
++	  for kernels started by a kexec after Valve's firmware has set up
++	  the display. It keeps the firmware's display pipeline running and
++	  scans out from DRM framebuffers directly, with page flips and
++	  vblank events. 1280x720, scaled to the HDMI mode by the hardware.
++
+ config TINYDRM_HX8357D
+ 	tristate "DRM support for HX8357D display panels"
+ 	depends on DRM && SPI
+diff --git a/drivers/gpu/drm/tiny/Makefile b/drivers/gpu/drm/tiny/Makefile
+index 48d30bf61..5f0fbd9e4 100644
+--- a/drivers/gpu/drm/tiny/Makefile
++++ b/drivers/gpu/drm/tiny/Makefile
+@@ -15,3 +15,4 @@ obj-$(CONFIG_TINYDRM_ILI9486)		+= ili9486.o
+ obj-$(CONFIG_TINYDRM_MI0283QT)		+= mi0283qt.o
+ obj-$(CONFIG_TINYDRM_REPAPER)		+= repaper.o
+ obj-$(CONFIG_TINYDRM_SHARP_MEMORY)	+= sharp-memory.o
++obj-$(CONFIG_DRM_STEAMLINK)		+= steamlink-drm.o
+diff --git a/drivers/gpu/drm/tiny/steamlink-drm.c b/drivers/gpu/drm/tiny/steamlink-drm.c
+new file mode 100755
+index 000000000..0ea77f4a5
+--- /dev/null
++++ b/drivers/gpu/drm/tiny/steamlink-drm.c
+@@ -0,0 +1,766 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * DRM driver for the Valve Steam Link's graphics (IG) plane, for kernels
++ * started by a "late" kexec from the stock firmware.
++ *
++ * Valve's firmware drives its UI through the Berlin VPP's IG plane at
++ * 1280x720 ARGB8888 (the VPP scales it to the HDMI mode). The CPU doesn't
++ * service the plane: a small "chain" command list sits in BCM scheduler
++ * queue Q0, which the CPCB0 vsync triggers. When it runs, the chain pushes
++ * two lists into Q13 (immediate): one re-arms the IG plane loader, the
++ * other restarts the AG dHub2D channel 9 read DMA (the plane's pixels) and
++ * the main video plane's DMA. See docs/register-dumps/stock-bcm-lists.txt
++ * in steamlink-linux-revival.
++ *
++ * After a kexec while the stock UI is up, the whole pipeline (HDMI, timing,
++ * scaler, colour conversion, plane setup) stays configured. This driver
++ * only builds the same lists and keeps Q0 fed, pointing the channel 9 DMA
++ * at the framebuffer userspace asked for: scanout is zero-copy, page flips
++ * take effect at the next vsync, and Q0 draining tells us when the vsync
++ * happened (there's no usable vsync interrupt for us), which gives vblank
++ * events.
++ *
++ * The hardware always applies per-pixel alpha (blending over the black
++ * video plane) and no register to turn that off has turned up, so XRGB8888
++ * pixels need 0xff in the X byte. GPU renderers write that. For buffers
++ * the CPU draws (dumb buffers not shared with another device, such as the
++ * fbdev console's), the driver sets the X bytes of the damaged area before
++ * showing it; framebuffers have a dirty hook so in-place updates report
++ * their damage.
++ */
++
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/hrtimer.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++
++#include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_damage_helper.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_fb_dma_helper.h>
++#include <drm/drm_fbdev_dma.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_managed.h>
++#include <drm/drm_modeset_helper_vtables.h>
++#include <drm/drm_print.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_vblank.h>
++
++#define DRV_NAME	"steamlink-drm"
++
++#define IG_W		1280
++#define IG_H		720
++#define IG_STRIDE	(IG_W * 4)
++#define IG_SIZE		(IG_STRIDE * IG_H)
++#define MTU		128	/* dHub transfer unit: pitch and address alignment */
++
++/* Main video plane source: 720x480 UYVY, kept black behind the IG plane. */
++#define MV_W		720
++#define MV_H		480
++#define MV_STRIDE	(MV_W * 2)
++#define MV_SIZE		(MV_STRIDE * MV_H)
++#define UYVY_BLACK	0x10801080u
++
++/* BCM scheduler (AVIO BCM) */
++#define BCM_BASE	0xf7b50000
++#define BCM_Q0_CMD	0x000		/* Q n at n*8: word 0 address, word 1 size|flags */
++#define BCM_Q13_CMD	0x068
++#define BCM_FULL_STS	0x144
++#define BCM_EMP_STS	0x148
++#define BCM_LIST_FLAG	0x10000000	/* as used by stock for every list */
++
++/* Registers written by the lists (physical addresses, executed by the BCM) */
++#define VPP_REG_12C64	0xf7f72c64	/* stock writes 0 every frame */
++#define VPP_REG_10420	0xf7f70420	/* stock writes 1 every frame */
++#define IG_LDR_SIZE	0xf7f71000	/* width << 16 | height */
++#define IG_LDR_CROP	0xf7f71004	/* 8-byte words per line << 16 */
++#define IG_LDR_START	0xf7f7100c
++#define VDH2D_CH0	0xf7f50d00	/* VPP dHub2D ch0: main video plane read */
++#define AGDH2D_CH9	0xf7d10e20	/* AG dHub2D ch9: graphics plane read */
++#define DH2D_MEM	0x00
++#define DH2D_DESC	0x04		/* stride | numLine << 16 | hdrLoop << 29 */
++#define DH2D_START	0x08
++#define DH2D_HDR	0x10
++
++/* List memory layout (u32 offsets in the 4 KiB list page) */
++#define VPP_LIST	0
++#define VPP_LEN		5		/* entries */
++#define DMA_LIST(i)	(16 + (i) * 32)
++#define DMA_LEN		10
++#define DMA_ADDR_WORD	12		/* AGDH2D_CH9 MEM value in a DMA list */
++#define DMA_DESC_WORD	14
++#define DMA_HDR_WORD	16
++#define CHAIN_LIST	96
++#define CHAIN_LEN	4
++#define CHAIN_DMA_WORD	4		/* which DMA list the chain pushes */
++
++/*
++ * HDMI TX amplitude settings (VPP HDMI_ctrl, 0xf7f700c0/c4). The stock
++ * kernel's galois_pe reboot notifier clears them when kexec runs, which
++ * turns the HDMI signal off. late-kexec.sh reads them before kexec and
++ * passes them on the kernel command line as steamlink_drm.hdmi_ctrl=A,B.
++ */
++#define VPP_HDMI_CTRL	0xf7f700c0
++static unsigned int hdmi_ctrl[2];
++static int hdmi_ctrl_n;
++module_param_array(hdmi_ctrl, uint, &hdmi_ctrl_n, 0444);
++MODULE_PARM_DESC(hdmi_ctrl, "HDMI_ctrl register values to restore (two words, from the stock firmware)");
++
++static unsigned int poll_us = 1000;
++module_param(poll_us, uint, 0444);
++MODULE_PARM_DESC(poll_us, "How often to check whether the vsync has run BCM Q0 (default 1000 us)");
++
++static unsigned int frames;
++module_param(frames, uint, 0444);
++MODULE_PARM_DESC(frames, "Vsyncs seen so far (read-only statistic)");
++
++static bool force;
++module_param(force, bool, 0444);
++MODULE_PARM_DESC(force, "Start even if BCM Q0 does not drain (another feeder may still be active)");
++
++struct sldrm {
++	struct drm_device drm;
++	struct drm_plane plane;
++	struct drm_crtc crtc;
++	struct drm_encoder encoder;
++	struct drm_connector connector;
++
++	void __iomem *bcm;
++	bool reserved;			/* mem is the DT reserved region */
++	void *mem;
++	dma_addr_t mem_dma;
++	size_t mem_size;
++	dma_addr_t blank_dma;		/* opaque black 1280x720, when the plane is off */
++	u32 *lists;
++	dma_addr_t lists_dma;
++
++	struct hrtimer timer;
++	bool vblank_on;			/* READ_ONCE/WRITE_ONCE */
++	spinlock_t lock;		/* the fields below, against the timer */
++	unsigned int active_list;	/* DMA list the chain points at */
++	u64 queued_seq;			/* chains queued so far */
++	u64 done_seq;			/* chains the vsync has run */
++	struct drm_pending_vblank_event *event;
++	u64 event_seq;			/* send event once done_seq reaches this */
++};
++
++#define to_sldrm(dev) container_of(dev, struct sldrm, drm)
++
++static struct platform_device *sldrm_pdev;
++
++static bool q0_idle(struct sldrm *sl)
++{
++	return (readl(sl->bcm + BCM_EMP_STS) & 1) && !(readl(sl->bcm + BCM_FULL_STS) & 1);
++}
++
++static u32 *put(u32 *l, u32 val, u32 reg)
++{
++	*l++ = val;
++	*l++ = reg;
++	return l;
++}
++
++static dma_addr_t list_dma(struct sldrm *sl, unsigned int word)
++{
++	return sl->lists_dma + word * 4;
++}
++
++static void sldrm_build_dma_list(struct sldrm *sl, unsigned int i, dma_addr_t mv_dma)
++{
++	u32 *l = sl->lists + DMA_LIST(i);
++
++	l = put(l, 0, VDH2D_CH0 + DH2D_START);
++	l = put(l, mv_dma, VDH2D_CH0 + DH2D_MEM);
++	l = put(l, 1 << 29 | MV_H << 16 | MV_STRIDE, VDH2D_CH0 + DH2D_DESC);
++	l = put(l, MV_STRIDE, VDH2D_CH0 + DH2D_HDR);
++	l = put(l, 1, VDH2D_CH0 + DH2D_START);
++	l = put(l, 0, AGDH2D_CH9 + DH2D_START);
++	l = put(l, sl->blank_dma, AGDH2D_CH9 + DH2D_MEM);	/* DMA_ADDR_WORD */
++	l = put(l, 1 << 29 | IG_H << 16 | IG_STRIDE, AGDH2D_CH9 + DH2D_DESC);
++	/* line size in 128-byte MTUs (bit 16 = size counted in MTUs) */
++	l = put(l, 1 << 16 | IG_STRIDE / MTU, AGDH2D_CH9 + DH2D_HDR);
++	put(l, 1, AGDH2D_CH9 + DH2D_START);
++}
++
++static void sldrm_build_lists(struct sldrm *sl, dma_addr_t mv_dma)
++{
++	u32 *l;
++
++	l = sl->lists + VPP_LIST;
++	l = put(l, 0, VPP_REG_12C64);
++	l = put(l, 1, VPP_REG_10420);
++	l = put(l, IG_W << 16 | IG_H, IG_LDR_SIZE);
++	l = put(l, (IG_STRIDE / 8) << 16, IG_LDR_CROP);
++	put(l, 1, IG_LDR_START);
++
++	sldrm_build_dma_list(sl, 0, mv_dma);
++	sldrm_build_dma_list(sl, 1, mv_dma);
++
++	l = sl->lists + CHAIN_LIST;
++	l = put(l, list_dma(sl, VPP_LIST), BCM_BASE + BCM_Q13_CMD);
++	l = put(l, BCM_LIST_FLAG | VPP_LEN * 8, BCM_BASE + BCM_Q13_CMD + 4);
++	l = put(l, list_dma(sl, DMA_LIST(0)), BCM_BASE + BCM_Q13_CMD);	/* CHAIN_DMA_WORD */
++	put(l, BCM_LIST_FLAG | DMA_LEN * 8, BCM_BASE + BCM_Q13_CMD + 4);
++	sl->active_list = 0;
++	/* The lists live in uncached memory; make sure they're in DRAM. */
++	wmb();
++}
++
++/*
++ * Point the plane at a new buffer: fill in the DMA list the chain isn't
++ * using, then switch the chain over with one word write, so the BCM always
++ * sees a consistent list. Called with sl->lock held.
++ */
++static void sldrm_set_scanout(struct sldrm *sl, dma_addr_t addr, unsigned int pitch)
++{
++	unsigned int next = !sl->active_list;
++	u32 *l = sl->lists + DMA_LIST(next);
++
++	l[DMA_ADDR_WORD] = addr;
++	l[DMA_DESC_WORD] = 1 << 29 | IG_H << 16 | pitch;
++	l[DMA_HDR_WORD] = 1 << 16 | IG_STRIDE / MTU;
++	wmb();
++	sl->lists[CHAIN_LIST + CHAIN_DMA_WORD] = list_dma(sl, DMA_LIST(next));
++	sl->active_list = next;
++	/* Order the switch before the Q0 status read in sldrm_target_seq(). */
++	mb();
++}
++
++/*
++ * The chain that will carry what's in the lists now. If a chain is queued
++ * and hasn't run yet, it reads the lists when the vsync triggers it, so it
++ * picks up the change. If Q0 is empty, the vsync already ran it (maybe
++ * before the change), so the next one does.
++ */
++static u64 sldrm_target_seq(struct sldrm *sl)
++{
++	return q0_idle(sl) ? sl->queued_seq + 1 : sl->queued_seq;
++}
++
++static enum hrtimer_restart sldrm_poll(struct hrtimer *t)
++{
++	struct sldrm *sl = container_of(t, struct sldrm, timer);
++	struct drm_crtc *crtc = &sl->crtc;
++	struct drm_pending_vblank_event *event = NULL;
++	bool vsync = false;
++
++	spin_lock(&sl->lock);
++	if (q0_idle(sl)) {
++		/* The vsync ran the queued chain: queue the next one. */
++		sl->done_seq = sl->queued_seq;
++		writel(list_dma(sl, CHAIN_LIST), sl->bcm + BCM_Q0_CMD);
++		writel(BCM_LIST_FLAG | CHAIN_LEN * 8, sl->bcm + BCM_Q0_CMD + 4);
++		sl->queued_seq++;
++		frames++;
++		vsync = true;
++		if (sl->event && sl->done_seq >= sl->event_seq) {
++			event = sl->event;
++			sl->event = NULL;
++		}
++	}
++	spin_unlock(&sl->lock);
++
++	/* DRM vblank calls take DRM locks: not under sl->lock. */
++	if (vsync && READ_ONCE(sl->vblank_on))
++		drm_crtc_handle_vblank(crtc);
++	if (event) {
++		spin_lock(&sl->drm.event_lock);
++		drm_crtc_send_vblank_event(crtc, event);
++		spin_unlock(&sl->drm.event_lock);
++		drm_crtc_vblank_put(crtc);
++	}
++
++	hrtimer_forward_now(t, ns_to_ktime(poll_us * 1000ull));
++	return HRTIMER_RESTART;
++}
++
++/* Plane */
++
++static const u32 sldrm_formats[] = {
++	DRM_FORMAT_XRGB8888,
++};
++
++/*
++ * Make a CPU-drawn area opaque (see the top of the file). Buffers that were
++ * shared (exported to the GPU, or imported) are left alone: the GPU writes
++ * the X byte itself, and doing this for every flipped frame would cost a
++ * few milliseconds each.
++ */
++static void sldrm_fix_alpha(struct drm_plane_state *old, struct drm_plane_state *new)
++{
++	struct drm_framebuffer *fb = new->fb;
++	struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, 0);
++	struct drm_atomic_helper_damage_iter iter;
++	struct drm_rect clip;
++
++	if (!obj || !obj->vaddr || obj->base.dma_buf || drm_gem_is_imported(&obj->base))
++		return;
++	drm_atomic_helper_damage_iter_init(&iter, old, new);
++	drm_atomic_for_each_plane_damage(&iter, &clip) {
++		u8 *row = (u8 *)obj->vaddr + fb->offsets[0] +
++			  clip.y1 * fb->pitches[0] + clip.x1 * 4 + 3;
++		int x, y, w = drm_rect_width(&clip);
++
++		for (y = clip.y1; y < clip.y2; y++, row += fb->pitches[0])
++			for (x = 0; x < w; x++)
++				row[x * 4] = 0xff;
++	}
++}
++
++static int sldrm_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_framebuffer *fb = new->fb;
++	struct drm_crtc_state *crtc_state;
++	int ret;
++
++	if (!fb || !new->crtc)
++		return 0;
++	crtc_state = drm_atomic_get_new_crtc_state(state, new->crtc);
++	ret = drm_atomic_helper_check_plane_state(new, crtc_state,
++						  DRM_PLANE_NO_SCALING, DRM_PLANE_NO_SCALING,
++						  false, true);
++	if (ret || !new->visible)
++		return ret;
++
++	/* The dHub reads whole 128-byte units: pitch and start must align. */
++	if (fb->pitches[0] % MTU || fb->pitches[0] > 0xffff) {
++		drm_dbg_kms(plane->dev, "pitch %u not a multiple of %u\n", fb->pitches[0], MTU);
++		return -EINVAL;
++	}
++	if ((fb->offsets[0] + (new->src.x1 >> 16) * 4) % MTU) {
++		drm_dbg_kms(plane->dev, "start not %u-byte aligned\n", MTU);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static void sldrm_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
++{
++	struct sldrm *sl = to_sldrm(plane->dev);
++	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
++	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
++	unsigned long flags;
++	dma_addr_t addr;
++	unsigned int pitch;
++
++	if (new->fb && new->visible) {
++		sldrm_fix_alpha(old, new);
++		addr = drm_fb_dma_get_gem_addr(new->fb, new, 0);
++		pitch = new->fb->pitches[0];
++	} else {
++		addr = sl->blank_dma;
++		pitch = IG_STRIDE;
++	}
++	spin_lock_irqsave(&sl->lock, flags);
++	sldrm_set_scanout(sl, addr, pitch);
++	spin_unlock_irqrestore(&sl->lock, flags);
++}
++
++static void sldrm_plane_atomic_disable(struct drm_plane *plane, struct drm_atomic_commit *state)
++{
++	struct sldrm *sl = to_sldrm(plane->dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&sl->lock, flags);
++	sldrm_set_scanout(sl, sl->blank_dma, IG_STRIDE);
++	spin_unlock_irqrestore(&sl->lock, flags);
++}
++
++static const struct drm_plane_helper_funcs sldrm_plane_helper_funcs = {
++	.atomic_check = sldrm_plane_atomic_check,
++	.atomic_update = sldrm_plane_atomic_update,
++	.atomic_disable = sldrm_plane_atomic_disable,
++};
++
++static const struct drm_plane_funcs sldrm_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	.reset = drm_atomic_helper_plane_reset,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++};
++
++/* CRTC */
++
++static void sldrm_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	drm_crtc_vblank_on(crtc);
++}
++
++static void sldrm_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	drm_crtc_vblank_off(crtc);
++
++	spin_lock_irq(&crtc->dev->event_lock);
++	if (crtc->state->event) {
++		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		crtc->state->event = NULL;
++	}
++	spin_unlock_irq(&crtc->dev->event_lock);
++}
++
++static void sldrm_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	struct sldrm *sl = to_sldrm(crtc->dev);
++	struct drm_pending_vblank_event *event = crtc->state->event;
++	unsigned long flags;
++
++	if (!event)
++		return;
++	crtc->state->event = NULL;
++
++	if (!crtc->state->active || drm_crtc_vblank_get(crtc)) {
++		spin_lock_irqsave(&crtc->dev->event_lock, flags);
++		drm_crtc_send_vblank_event(crtc, event);
++		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++		return;
++	}
++
++	spin_lock_irqsave(&sl->lock, flags);
++	WARN_ON(sl->event);
++	sl->event = event;
++	sl->event_seq = sldrm_target_seq(sl);
++	spin_unlock_irqrestore(&sl->lock, flags);
++}
++
++static int sldrm_enable_vblank(struct drm_crtc *crtc)
++{
++	WRITE_ONCE(to_sldrm(crtc->dev)->vblank_on, true);
++	return 0;
++}
++
++static void sldrm_disable_vblank(struct drm_crtc *crtc)
++{
++	WRITE_ONCE(to_sldrm(crtc->dev)->vblank_on, false);
++}
++
++static const struct drm_crtc_helper_funcs sldrm_crtc_helper_funcs = {
++	.atomic_enable = sldrm_crtc_atomic_enable,
++	.atomic_disable = sldrm_crtc_atomic_disable,
++	.atomic_flush = sldrm_crtc_atomic_flush,
++};
++
++static const struct drm_crtc_funcs sldrm_crtc_funcs = {
++	.reset = drm_atomic_helper_crtc_reset,
++	.destroy = drm_crtc_cleanup,
++	.set_config = drm_atomic_helper_set_config,
++	.page_flip = drm_atomic_helper_page_flip,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
++	.enable_vblank = sldrm_enable_vblank,
++	.disable_vblank = sldrm_disable_vblank,
++};
++
++/* Connector: whatever the firmware set up; the VPP scales 1280x720 to it. */
++
++static int sldrm_connector_get_modes(struct drm_connector *connector)
++{
++	/* CEA-861 720p60; the real HDMI mode is whatever the firmware chose */
++	static const struct drm_display_mode mode = {
++		DRM_MODE("1280x720", DRM_MODE_TYPE_DRIVER, 74250, 1280, 1390,
++			 1430, 1650, 0, 720, 725, 730, 750, 0,
++			 DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC),
++	};
++
++	return drm_connector_helper_get_modes_fixed(connector, &mode);
++}
++
++static const struct drm_connector_helper_funcs sldrm_connector_helper_funcs = {
++	.get_modes = sldrm_connector_get_modes,
++};
++
++static const struct drm_connector_funcs sldrm_connector_funcs = {
++	.reset = drm_atomic_helper_connector_reset,
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.destroy = drm_connector_cleanup,
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++static const struct drm_mode_config_funcs sldrm_mode_config_funcs = {
++	.fb_create = drm_gem_fb_create_with_dirty,
++	.atomic_check = drm_atomic_helper_check,
++	.atomic_commit = drm_atomic_helper_commit,
++};
++
++/* Dumb buffers: pitch in whole 128-byte dHub units. */
++static int sldrm_dumb_create(struct drm_file *file, struct drm_device *drm,
++			     struct drm_mode_create_dumb *args)
++{
++	args->pitch = ALIGN(DIV_ROUND_UP(args->width * args->bpp, 8), MTU);
++	return drm_gem_dma_dumb_create_internal(file, drm, args);
++}
++
++DEFINE_DRM_GEM_DMA_FOPS(sldrm_fops);
++
++static const struct drm_driver sldrm_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.fops = &sldrm_fops,
++	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(sldrm_dumb_create),
++	DRM_FBDEV_DMA_DRIVER_OPS,
++	.name = "steamlink",
++	.desc = "Valve Steam Link IG plane (late hand-over)",
++	.major = 1,
++	.minor = 0,
++};
++
++static void sldrm_restore_hdmi(struct device *dev)
++{
++	void __iomem *h;
++
++	if (hdmi_ctrl_n != 2)
++		return;
++	h = ioremap(VPP_HDMI_CTRL, 8);
++	if (!h)
++		return;
++	dev_info(dev, "HDMI_ctrl %08x %08x -> %08x %08x\n",
++		 readl(h), readl(h + 4), hdmi_ctrl[0], hdmi_ctrl[1]);
++	writel(hdmi_ctrl[0], h);
++	writel(hdmi_ctrl[1], h + 4);
++	iounmap(h);
++}
++
++static void sldrm_free_mem(struct sldrm *sl)
++{
++	if (!sl->mem)
++		return;
++	if (sl->reserved)
++		memunmap(sl->mem);
++	else
++		dma_free_wc(sl->drm.dev, sl->mem_size, sl->mem, sl->mem_dma);
++	sl->mem = NULL;
++}
++
++/* Stop feeding Q0 and wait for the last queued frame to run. */
++static void sldrm_stop(struct sldrm *sl)
++{
++	int i;
++
++	hrtimer_cancel(&sl->timer);
++	for (i = 0; i < 100 && !q0_idle(sl); i++)
++		msleep(1);
++	msleep(40);
++}
++
++/*
++ * Memory for the blank frame, the black video plane and the lists:
++ * blank (1280x720) | video plane (720x480 UYVY) | lists (one page).
++ * Prefer the "valve,steamlink-ig-memory" reserved region, else DMA memory.
++ */
++static int sldrm_alloc_mem(struct sldrm *sl, dma_addr_t *mv_dma)
++{
++	struct device *dev = sl->drm.dev;
++	struct device_node *np;
++	struct resource res;
++	u32 *v;
++	size_t off;
++	int i;
++
++	sl->mem_size = PAGE_ALIGN(IG_SIZE) + PAGE_ALIGN(MV_SIZE) + PAGE_SIZE;
++	np = of_find_compatible_node(NULL, NULL, "valve,steamlink-ig-memory");
++	if (np && !of_address_to_resource(np, 0, &res) && resource_size(&res) >= sl->mem_size) {
++		sl->mem = memremap(res.start, sl->mem_size, MEMREMAP_WC);
++		sl->mem_dma = res.start;
++		sl->reserved = !!sl->mem;
++	}
++	of_node_put(np);
++	if (!sl->mem)
++		sl->mem = dma_alloc_wc(dev, sl->mem_size, &sl->mem_dma, GFP_KERNEL);
++	if (!sl->mem)
++		return -ENOMEM;
++
++	v = sl->mem;
++	sl->blank_dma = sl->mem_dma;
++	for (i = 0; i < IG_SIZE / 4; i++)
++		v[i] = 0xff000000;
++	off = PAGE_ALIGN(IG_SIZE);
++	v = sl->mem + off;
++	*mv_dma = sl->mem_dma + off;
++	for (i = 0; i < MV_SIZE / 4; i++)
++		v[i] = UYVY_BLACK;
++	off += PAGE_ALIGN(MV_SIZE);
++	sl->lists = sl->mem + off;
++	sl->lists_dma = sl->mem_dma + off;
++	memset(sl->lists, 0, PAGE_SIZE);
++	return 0;
++}
++
++static int sldrm_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct sldrm *sl;
++	struct drm_device *drm;
++	dma_addr_t mv_dma;
++	int i, ret;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	sl = devm_drm_dev_alloc(dev, &sldrm_driver, struct sldrm, drm);
++	if (IS_ERR(sl))
++		return PTR_ERR(sl);
++	drm = &sl->drm;
++	spin_lock_init(&sl->lock);
++	hrtimer_setup(&sl->timer, sldrm_poll, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++
++	sl->bcm = devm_ioremap(dev, BCM_BASE, 0x1000);
++	if (!sl->bcm)
++		return -ENOMEM;
++
++	/* Nothing else may be feeding Q0 (e.g. the stock display process). */
++	for (i = 0; i < 100 && !q0_idle(sl); i++)
++		msleep(1);
++	if (!q0_idle(sl)) {
++		dev_warn(dev, "BCM Q0 is not draining (EMP_STS %08x)%s\n",
++			 readl(sl->bcm + BCM_EMP_STS), force ? "" : "; use force=1 to start anyway");
++		if (!force)
++			return -EBUSY;
++	}
++
++	ret = sldrm_alloc_mem(sl, &mv_dma);
++	if (ret)
++		return ret;
++	sldrm_build_lists(sl, mv_dma);
++	sldrm_restore_hdmi(dev);
++	hrtimer_start(&sl->timer, ns_to_ktime(poll_us * 1000ull), HRTIMER_MODE_REL);
++
++	ret = drmm_mode_config_init(drm);
++	if (ret)
++		goto err_stop;
++	drm->mode_config.min_width = IG_W;
++	drm->mode_config.min_height = IG_H;
++	drm->mode_config.max_width = 4096;
++	drm->mode_config.max_height = 4096;
++	drm->mode_config.preferred_depth = 24;
++	drm->mode_config.funcs = &sldrm_mode_config_funcs;
++
++	ret = drm_universal_plane_init(drm, &sl->plane, 0, &sldrm_plane_funcs,
++				       sldrm_formats, ARRAY_SIZE(sldrm_formats), NULL,
++				       DRM_PLANE_TYPE_PRIMARY, NULL);
++	if (ret)
++		goto err_stop;
++	drm_plane_helper_add(&sl->plane, &sldrm_plane_helper_funcs);
++	drm_plane_enable_fb_damage_clips(&sl->plane);
++
++	ret = drm_crtc_init_with_planes(drm, &sl->crtc, &sl->plane, NULL,
++					&sldrm_crtc_funcs, NULL);
++	if (ret)
++		goto err_stop;
++	drm_crtc_helper_add(&sl->crtc, &sldrm_crtc_helper_funcs);
++
++	ret = drm_simple_encoder_init(drm, &sl->encoder, DRM_MODE_ENCODER_TMDS);
++	if (ret)
++		goto err_stop;
++	sl->encoder.possible_crtcs = drm_crtc_mask(&sl->crtc);
++
++	ret = drm_connector_init(drm, &sl->connector, &sldrm_connector_funcs,
++				 DRM_MODE_CONNECTOR_HDMIA);
++	if (ret)
++		goto err_stop;
++	drm_connector_helper_add(&sl->connector, &sldrm_connector_helper_funcs);
++	ret = drm_connector_attach_encoder(&sl->connector, &sl->encoder);
++	if (ret)
++		goto err_stop;
++
++	ret = drm_vblank_init(drm, 1);
++	if (ret)
++		goto err_stop;
++	drm_mode_config_reset(drm);
++
++	ret = drm_dev_register(drm, 0);
++	if (ret)
++		goto err_stop;
++	platform_set_drvdata(pdev, sl);
++
++	drm_client_setup(drm, NULL);
++
++	drm_info(drm, "IG plane 1280x720, lists at %pad, blank frame in %s memory\n",
++		 &sl->lists_dma, sl->reserved ? "reserved" : "DMA");
++	return 0;
++
++err_stop:
++	sldrm_stop(sl);
++	sldrm_free_mem(sl);
++	return ret;
++}
++
++static void sldrm_remove(struct platform_device *pdev)
++{
++	struct sldrm *sl = platform_get_drvdata(pdev);
++
++	drm_dev_unplug(&sl->drm);
++	drm_atomic_helper_shutdown(&sl->drm);
++	sldrm_stop(sl);
++	sldrm_free_mem(sl);
++}
++
++static void sldrm_shutdown(struct platform_device *pdev)
++{
++	struct sldrm *sl = platform_get_drvdata(pdev);
++
++	drm_atomic_helper_shutdown(&sl->drm);
++}
++
++static struct platform_driver sldrm_platform_driver = {
++	.driver = { .name = DRV_NAME },
++	.probe = sldrm_probe,
++	.remove = sldrm_remove,
++	.shutdown = sldrm_shutdown,
++};
++
++/*
++ * Not described in the device tree: this only works after a late kexec,
++ * so the module is loaded on purpose (steamlink-display.service) and
++ * creates its own device.
++ */
++static int __init sldrm_init(void)
++{
++	struct platform_device_info pdi = {
++		.name = DRV_NAME,
++		.id = PLATFORM_DEVID_NONE,
++		.dma_mask = DMA_BIT_MASK(32),
++	};
++	int ret;
++
++	ret = platform_driver_register(&sldrm_platform_driver);
++	if (ret)
++		return ret;
++	sldrm_pdev = platform_device_register_full(&pdi);
++	if (IS_ERR(sldrm_pdev)) {
++		platform_driver_unregister(&sldrm_platform_driver);
++		return PTR_ERR(sldrm_pdev);
++	}
++	if (!platform_get_drvdata(sldrm_pdev)) {
++		/* probe failed: don't leave a useless module loaded */
++		platform_device_unregister(sldrm_pdev);
++		platform_driver_unregister(&sldrm_platform_driver);
++		return -ENODEV;
++	}
++	return 0;
++}
++
++static void __exit sldrm_exit(void)
++{
++	platform_device_unregister(sldrm_pdev);
++	platform_driver_unregister(&sldrm_platform_driver);
++}
++
++module_init(sldrm_init);
++module_exit(sldrm_exit);
++
++MODULE_DESCRIPTION("DRM driver for the Valve Steam Link IG plane (after a late kexec)");
++MODULE_LICENSE("GPL");

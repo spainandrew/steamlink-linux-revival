@@ -1,0 +1,36 @@
+Subject: [PATCH 2/4] drm/etnaviv: ungate clocks left off by a previous driver
+
+On the Valve Steam Link the stock firmware's Vivante driver (galcore) gates
+the GPU through HI_CLOCK_CONTROL when it's idle. After a kexec into
+mainline, the clock control register still reads 0x00070007 (3D/2D clocks
+disabled), and reading the identification registers in that state hangs
+the bus. Reload the clock control register before identifying the GPU if
+the clocks are gated or the GPU is isolated.
+
+---
+ drivers/gpu/drm/etnaviv/etnaviv_gpu.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+index 5c23182f4..be984c710 100644
+--- a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
++++ b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+@@ -848,6 +848,18 @@ int etnaviv_gpu_init(struct etnaviv_gpu *gpu)
+ 		goto fail;
+ 	}
+ 
++	/*
++	 * A vendor driver that ran before a kexec (Valve Steam Link firmware)
++	 * may have left the core clocks gated in HI_CLOCK_CONTROL. Reading the
++	 * identity registers in that state hangs the bus, so ungate first.
++	 */
++	if (gpu_read(gpu, VIVS_HI_CLOCK_CONTROL) &
++	    (VIVS_HI_CLOCK_CONTROL_CLK3D_DIS | VIVS_HI_CLOCK_CONTROL_CLK2D_DIS |
++	     VIVS_HI_CLOCK_CONTROL_ISOLATE_GPU)) {
++		dev_info(gpu->dev, "ungating clocks left off by a previous driver\n");
++		etnaviv_gpu_load_clock(gpu, VIVS_HI_CLOCK_CONTROL_FSCALE_VAL(0x40));
++	}
++
+ 	etnaviv_hw_identify(gpu);
+ 
+ 	if (gpu->identity.model == 0) {

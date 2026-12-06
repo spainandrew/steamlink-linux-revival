@@ -1,0 +1,517 @@
+Subject: [PATCH 4/4] ALSA: arm: add Steam Link HDMI audio (late hand-over)
+
+Valve's firmware sets up HDMI audio (48 kHz stereo) and streams it
+continuously from VPP dHub channel 7, refilling it from the channel's
+interrupt. After a kexec the HDMI side stays configured, so this driver
+keeps feeding the channel from an ALSA PCM ring buffer (S32_LE, 16-bit
+samples in the top half, 48 kHz stereo), and zero buffers when nothing
+is playing.
+
+---
+ sound/arm/Kconfig          |  10 +
+ sound/arm/Makefile         |   3 +
+ sound/arm/steamlink-hdmi.c | 466 +++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 479 insertions(+)
+
+diff --git a/sound/arm/Kconfig b/sound/arm/Kconfig
+index 09054ce80..1dde7b30b 100644
+--- a/sound/arm/Kconfig
++++ b/sound/arm/Kconfig
+@@ -18,4 +18,14 @@ config SND_ARMAACI
+ 	select SND_PCM
+ 	select SND_AC97_CODEC
+ 
++config SND_STEAMLINK_HDMI
++	tristate "Valve Steam Link HDMI audio (late hand-over)"
++	depends on ARCH_BERLIN || COMPILE_TEST
++	depends on OF_IRQ
++	select SND_PCM
++	help
++	  HDMI audio output on the original Valve Steam Link, for kernels
++	  started by a kexec after Valve's firmware has set up HDMI. The
++	  driver keeps feeding the firmware's HDMI audio DMA channel.
++
+ endif	# SND_ARM
+diff --git a/sound/arm/Makefile b/sound/arm/Makefile
+index 6b91eb796..423e5e456 100644
+--- a/sound/arm/Makefile
++++ b/sound/arm/Makefile
+@@ -5,3 +5,6 @@
+ 
+ obj-$(CONFIG_SND_ARMAACI)	+= snd-aaci.o
+ snd-aaci-y			:= aaci.o
++
++obj-$(CONFIG_SND_STEAMLINK_HDMI)	+= snd-steamlink-hdmi.o
++snd-steamlink-hdmi-y		:= steamlink-hdmi.o
+diff --git a/sound/arm/steamlink-hdmi.c b/sound/arm/steamlink-hdmi.c
+new file mode 100755
+index 000000000..a816646da
+--- /dev/null
++++ b/sound/arm/steamlink-hdmi.c
+@@ -0,0 +1,466 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Steam Link HDMI audio, after a late kexec hand-over.
++ *
++ * Valve's firmware sets up HDMI audio (48 kHz stereo) and then streams it
++ * continuously: its kernel driver (galois_pe, pe_driver.c) queues one 3072
++ * byte buffer at a time on VPP dHub channel 7 ("HDMI_R") and refills it from
++ * the channel's interrupt, sending a zero buffer when there's no data. The
++ * HDMI side stays configured across a kexec, so all Linux has to do is keep
++ * feeding that channel, which this driver does from an ALSA PCM ring buffer.
++ *
++ * Samples are S32_LE, left-justified (Valve's mixer puts 16-bit samples in the
++ * top half), interleaved stereo. The rate is fixed at 48 kHz by the firmware.
++ *
++ * VPP dHub (0xf7f40000): HBO SRAM at +0, dHub registers at +0x10000. Channel
++ * 7's command queue is HBO queue 14, 4 x 64-bit entries at SRAM 0x8400. A
++ * command is (address, header); header = interrupt | size-in-MTUs | MTU count.
++ * Completion pushes dHub semaphore 7, whose "full" interrupt reaches the GIC
++ * as SPI 0. Register layout from Marvell's GPL dHub code (hal_dhub.c,
++ * avio_dhub_drv.c) in Valve's steamlink-sdk.
++ *
++ * Copyright 2026 steamlink-linux-revival contributors
++ */
++
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/platform_device.h>
++#include <sound/core.h>
++#include <sound/initval.h>
++#include <sound/pcm.h>
++
++#define DRV_NAME	"steamlink-hdmi"
++
++#define VPP_DHUB_PHYS	0xf7f40000
++#define VPP_DHUB_SIZE	0x20000
++
++#define SRAM_HDMI_CMDQ	0x8400		/* HBO queue 14 = channel 7 cmdQ */
++#define DHUB_REG	0x10000
++#define SEMA		(DHUB_REG + 0x000)	/* dHub (interrupt) SemaHub */
++#define SEMA_ARR(id)	(SEMA + 0x100 + (id) * 0x14)
++#define SEMA_CFG	0x0
++#define SEMA_INTR(cpu)	(0x4 + (cpu) * 4)
++#define SEMA_POP	(SEMA + 0x384)
++#define SEMA_FULL	(SEMA + 0x38c)
++#define HBO_FIFOCTL	(DHUB_REG + 0x400)	/* HBO queue SemaHub */
++#define HBO_QUERY(q)	(HBO_FIFOCTL + ((q) << 2))	/* producer view */
++#define HBO_PUSH	(HBO_FIFOCTL + 0x380)
++
++#define HDMI_CH		7
++#define HDMI_CMDQ	(HDMI_CH * 2)
++#define CMDQ_DEPTH	4
++#define INTR_FULL	BIT(1)
++#define MTU		128
++#define CMD_HDR(bytes)	(BIT(28) | BIT(16) | ((bytes) / MTU))
++
++#define RATE		48000
++#define FRAME_BYTES	8
++#define ZERO_BYTES	3072		/* 8 ms, like the stock firmware */
++#define INFLIGHT	2
++
++#define Q_ZERO		0	/* the zero buffer */
++#define Q_PCM		1	/* a PCM period, counts towards the pointer */
++#define Q_STALE		2	/* a PCM period queued before a stop */
++
++static int index = SNDRV_DEFAULT_IDX1;
++module_param(index, int, 0444);
++MODULE_PARM_DESC(index, "ALSA card index");
++
++static unsigned int irqs;
++module_param(irqs, uint, 0444);
++MODULE_PARM_DESC(irqs, "Channel interrupts handled (statistics)");
++
++static unsigned int underruns;
++module_param(underruns, uint, 0444);
++MODULE_PARM_DESC(underruns, "Times the command queue ran empty (statistics)");
++
++struct slhdmi {
++	struct platform_device *pdev;
++	struct snd_card *card;
++	struct snd_pcm_substream *substream;
++	void __iomem *base;
++	int irq;
++	spinlock_t lock;
++
++	void *zero;
++	dma_addr_t zero_dma;
++
++	/* Queued on the channel, oldest first: Q_ZERO, Q_PCM or Q_STALE */
++	u8 q[CMDQ_DEPTH];
++	unsigned int q_len;
++
++	bool running;
++	unsigned int period_bytes, periods;
++	unsigned int next_period;	/* next PCM period to queue */
++	unsigned int done_period;	/* PCM periods played, mod periods */
++};
++
++static struct platform_device *slhdmi_pdev;
++
++static int slhdmi_push_cmd(struct slhdmi *s, dma_addr_t addr, unsigned int bytes)
++{
++	u32 resp = readl(s->base + HBO_QUERY(HDMI_CMDQ));
++	unsigned int cnt = resp & 0xffff, ptr = resp >> 16;
++	void __iomem *e;
++
++	if (cnt >= CMDQ_DEPTH || ptr >= CMDQ_DEPTH)
++		return -EBUSY;
++	e = s->base + SRAM_HDMI_CMDQ + ptr * 8;
++	writel(addr, e);
++	writel(CMD_HDR(bytes), e + 4);
++	writel(HDMI_CMDQ | (1 << 8), s->base + HBO_PUSH);
++	return 0;
++}
++
++/* Called with s->lock held. Keeps INFLIGHT buffers queued. */
++static void slhdmi_refill(struct slhdmi *s)
++{
++	while (s->q_len < INFLIGHT) {
++		struct snd_pcm_runtime *rt = s->substream ? s->substream->runtime : NULL;
++		bool pcm = s->running && rt;
++		int ret;
++
++		if (pcm)
++			ret = slhdmi_push_cmd(s, rt->dma_addr + s->next_period * s->period_bytes,
++					      s->period_bytes);
++		else
++			ret = slhdmi_push_cmd(s, s->zero_dma, ZERO_BYTES);
++		if (ret)
++			break;
++		if (pcm)
++			s->next_period = (s->next_period + 1) % s->periods;
++		s->q[s->q_len++] = pcm ? Q_PCM : Q_ZERO;
++	}
++}
++
++static irqreturn_t slhdmi_irq(int irq, void *data)
++{
++	struct slhdmi *s = data;
++	struct snd_pcm_substream *elapsed = NULL;
++	u32 full = readl(s->base + SEMA_FULL);
++	unsigned long flags;
++	unsigned int id;
++
++	if (!full)
++		return IRQ_NONE;
++	/* Acknowledge everything; only channel 7 should be enabled. */
++	for (id = 0; id < 32; id++) {
++		if (full & BIT(id)) {
++			writel(id | (1 << 8), s->base + SEMA_POP);
++			writel(BIT(id), s->base + SEMA_FULL);
++		}
++	}
++	if (!(full & BIT(HDMI_CH)))
++		return IRQ_HANDLED;
++
++	irqs++;
++	spin_lock_irqsave(&s->lock, flags);
++	if (s->q_len) {
++		u8 what = s->q[0];
++
++		s->q_len--;
++		memmove(s->q, s->q + 1, s->q_len);
++		if (what == Q_PCM && s->running && s->substream) {
++			s->done_period = (s->done_period + 1) % s->periods;
++			elapsed = s->substream;
++		}
++	}
++	if (!s->q_len)
++		underruns++;
++	slhdmi_refill(s);
++	spin_unlock_irqrestore(&s->lock, flags);
++
++	if (elapsed)
++		snd_pcm_period_elapsed(elapsed);
++	return IRQ_HANDLED;
++}
++
++static const struct snd_pcm_hardware slhdmi_hw = {
++	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats = SNDRV_PCM_FMTBIT_S32_LE,
++	.rates = SNDRV_PCM_RATE_48000,
++	.rate_min = RATE,
++	.rate_max = RATE,
++	.channels_min = 2,
++	.channels_max = 2,
++	.buffer_bytes_max = 256 * 1024,
++	.period_bytes_min = 512,
++	.period_bytes_max = 32768,
++	.periods_min = 2,
++	.periods_max = 256,
++};
++
++static int slhdmi_open(struct snd_pcm_substream *ss)
++{
++	struct slhdmi *s = snd_pcm_substream_chip(ss);
++	struct snd_pcm_runtime *rt = ss->runtime;
++	int ret;
++
++	rt->hw = slhdmi_hw;
++	ret = snd_pcm_hw_constraint_step(rt, 0, SNDRV_PCM_HW_PARAM_PERIOD_BYTES, MTU);
++	if (ret < 0)
++		return ret;
++	ret = snd_pcm_hw_constraint_step(rt, 0, SNDRV_PCM_HW_PARAM_BUFFER_BYTES, MTU);
++	if (ret < 0)
++		return ret;
++	ret = snd_pcm_hw_constraint_integer(rt, SNDRV_PCM_HW_PARAM_PERIODS);
++	if (ret < 0)
++		return ret;
++	ret = snd_pcm_hw_constraint_msbits(rt, 0, 32, 24);
++	if (ret < 0)
++		return ret;
++	s->substream = ss;
++	return 0;
++}
++
++static int slhdmi_close(struct snd_pcm_substream *ss)
++{
++	struct slhdmi *s = snd_pcm_substream_chip(ss);
++	unsigned long flags;
++	unsigned int i;
++
++	spin_lock_irqsave(&s->lock, flags);
++	s->running = false;
++	s->substream = NULL;
++	for (i = 0; i < s->q_len; i++)
++		if (s->q[i] == Q_PCM)
++			s->q[i] = Q_STALE;
++	spin_unlock_irqrestore(&s->lock, flags);
++	return 0;
++}
++
++static bool slhdmi_pcm_queued(struct slhdmi *s)
++{
++	unsigned int i;
++
++	for (i = 0; i < s->q_len; i++)
++		if (s->q[i] != Q_ZERO)
++			return true;
++	return false;
++}
++
++static int slhdmi_hw_free(struct snd_pcm_substream *ss)
++{
++	struct slhdmi *s = snd_pcm_substream_chip(ss);
++	unsigned long flags;
++	int wait = 0;
++
++	/* The hardware may still read periods queued before the stop. */
++	spin_lock_irqsave(&s->lock, flags);
++	while (slhdmi_pcm_queued(s) && wait++ < 50) {
++		spin_unlock_irqrestore(&s->lock, flags);
++		usleep_range(1000, 2000);
++		spin_lock_irqsave(&s->lock, flags);
++	}
++	spin_unlock_irqrestore(&s->lock, flags);
++	return 0;
++}
++
++static int slhdmi_prepare(struct snd_pcm_substream *ss)
++{
++	struct slhdmi *s = snd_pcm_substream_chip(ss);
++	struct snd_pcm_runtime *rt = ss->runtime;
++	unsigned long flags;
++
++	spin_lock_irqsave(&s->lock, flags);
++	s->period_bytes = frames_to_bytes(rt, rt->period_size);
++	s->periods = rt->periods;
++	s->next_period = 0;
++	s->done_period = 0;
++	spin_unlock_irqrestore(&s->lock, flags);
++	return 0;
++}
++
++static int slhdmi_trigger(struct snd_pcm_substream *ss, int cmd)
++{
++	struct slhdmi *s = snd_pcm_substream_chip(ss);
++	unsigned long flags;
++	unsigned int i;
++	int ret = 0;
++
++	spin_lock_irqsave(&s->lock, flags);
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++		s->running = true;
++		slhdmi_refill(s);
++		break;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++		s->running = false;
++		for (i = 0; i < s->q_len; i++)
++			if (s->q[i] == Q_PCM)
++				s->q[i] = Q_STALE;
++		break;
++	default:
++		ret = -EINVAL;
++	}
++	spin_unlock_irqrestore(&s->lock, flags);
++	return ret;
++}
++
++static snd_pcm_uframes_t slhdmi_pointer(struct snd_pcm_substream *ss)
++{
++	struct slhdmi *s = snd_pcm_substream_chip(ss);
++
++	return bytes_to_frames(ss->runtime, s->done_period * s->period_bytes);
++}
++
++static const struct snd_pcm_ops slhdmi_ops = {
++	.open = slhdmi_open,
++	.close = slhdmi_close,
++	.hw_free = slhdmi_hw_free,
++	.prepare = slhdmi_prepare,
++	.trigger = slhdmi_trigger,
++	.pointer = slhdmi_pointer,
++};
++
++static int slhdmi_map_irq(void)
++{
++	struct of_phandle_args args = {
++		.args_count = 3,
++		.args = { 0 /* SPI */, 0, IRQ_TYPE_LEVEL_HIGH },
++	};
++	int irq;
++
++	args.np = of_find_compatible_node(NULL, NULL, "arm,cortex-a9-gic");
++	if (!args.np)
++		return -ENODEV;
++	irq = irq_create_of_mapping(&args);
++	of_node_put(args.np);
++	return irq ? irq : -EINVAL;
++}
++
++static int slhdmi_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct snd_card *card;
++	struct snd_pcm *pcm;
++	struct slhdmi *s;
++	unsigned long flags;
++	unsigned int id;
++	int ret;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++	ret = snd_devm_card_new(dev, index, "SteamLinkHDMI", THIS_MODULE,
++				sizeof(*s), &card);
++	if (ret)
++		return ret;
++	s = card->private_data;
++	s->pdev = pdev;
++	s->card = card;
++	spin_lock_init(&s->lock);
++
++	s->base = devm_ioremap(dev, VPP_DHUB_PHYS, VPP_DHUB_SIZE);
++	if (!s->base)
++		return -ENOMEM;
++	s->zero = dmam_alloc_coherent(dev, ZERO_BYTES, &s->zero_dma, GFP_KERNEL);
++	if (!s->zero)
++		return -ENOMEM;
++	memset(s->zero, 0, ZERO_BYTES);
++
++	s->irq = slhdmi_map_irq();
++	if (s->irq < 0)
++		return s->irq;
++
++	/*
++	 * Mask every dHub semaphore interrupt (Valve's firmware enabled
++	 * vsync and other sources nobody handles now), acknowledge anything
++	 * pending, then enable only channel 7's completion interrupt.
++	 */
++	for (id = 0; id < 32; id++)
++		writel(0, s->base + SEMA_ARR(id) + SEMA_INTR(0));
++	for (id = 0; id < 32; id++) {
++		if (readl(s->base + SEMA_FULL) & BIT(id)) {
++			writel(id | (1 << 8), s->base + SEMA_POP);
++			writel(BIT(id), s->base + SEMA_FULL);
++		}
++	}
++	writel(1, s->base + SEMA_ARR(HDMI_CH) + SEMA_CFG);
++
++	ret = devm_request_irq(dev, s->irq, slhdmi_irq, 0, DRV_NAME, s);
++	if (ret)
++		return ret;
++	writel(INTR_FULL, s->base + SEMA_ARR(HDMI_CH) + SEMA_INTR(0));
++
++	spin_lock_irqsave(&s->lock, flags);
++	slhdmi_refill(s);
++	spin_unlock_irqrestore(&s->lock, flags);
++
++	ret = snd_pcm_new(card, "HDMI", 0, 1, 0, &pcm);
++	if (ret)
++		goto err;
++	pcm->private_data = s;
++	strscpy(pcm->name, "Steam Link HDMI", sizeof(pcm->name));
++	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &slhdmi_ops);
++	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV, dev,
++				       64 * 1024, slhdmi_hw.buffer_bytes_max);
++
++	strscpy(card->driver, "SteamLinkHDMI", sizeof(card->driver));
++	strscpy(card->shortname, "Steam Link HDMI", sizeof(card->shortname));
++	snprintf(card->longname, sizeof(card->longname),
++		 "Steam Link HDMI audio (VPP dHub ch%d, irq %d)", HDMI_CH, s->irq);
++	ret = snd_card_register(card);
++	if (ret)
++		goto err;
++	platform_set_drvdata(pdev, s);
++	dev_info(dev, "HDMI audio on VPP dHub channel %d, irq %d\n", HDMI_CH, s->irq);
++	return 0;
++
++err:
++	writel(0, s->base + SEMA_ARR(HDMI_CH) + SEMA_INTR(0));
++	msleep(2 * INFLIGHT * 8 + 10);
++	return ret;
++}
++
++static void slhdmi_remove(struct platform_device *pdev)
++{
++	struct slhdmi *s = platform_get_drvdata(pdev);
++
++	/* Stop refilling; let the queued buffers drain before they're freed. */
++	writel(0, s->base + SEMA_ARR(HDMI_CH) + SEMA_INTR(0));
++	disable_irq(s->irq);
++	msleep(2 * INFLIGHT * 8 + 10);
++	enable_irq(s->irq);
++}
++
++static struct platform_driver slhdmi_driver = {
++	.probe = slhdmi_probe,
++	.remove = slhdmi_remove,
++	.driver = { .name = DRV_NAME },
++};
++
++static int __init slhdmi_init(void)
++{
++	int ret = platform_driver_register(&slhdmi_driver);
++
++	if (ret)
++		return ret;
++	slhdmi_pdev = platform_device_register_simple(DRV_NAME, -1, NULL, 0);
++	if (IS_ERR(slhdmi_pdev)) {
++		platform_driver_unregister(&slhdmi_driver);
++		return PTR_ERR(slhdmi_pdev);
++	}
++	return 0;
++}
++
++static void __exit slhdmi_exit(void)
++{
++	platform_device_unregister(slhdmi_pdev);
++	platform_driver_unregister(&slhdmi_driver);
++}
++
++module_init(slhdmi_init);
++module_exit(slhdmi_exit);
++
++MODULE_DESCRIPTION("Steam Link HDMI audio (after a late kexec hand-over)");
++MODULE_LICENSE("GPL");

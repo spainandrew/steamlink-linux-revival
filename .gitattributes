@@ -1,0 +1,3 @@
+# Scripts run on the Steam Link / Linux: keep LF line endings even on Windows.
+* text=auto eol=lf
+*.patch -text
